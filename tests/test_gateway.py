@@ -2,6 +2,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import sys
 import threading
 import unittest
@@ -99,6 +100,29 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(self.request('GET', '/api/tags', headers={'x-api-key': self.key})[0], 429)
         finally:
             self.gateway.slots.release()
+
+    def test_readyz_needs_no_key_and_reports_upstream(self):
+        status, _, body = self.request('GET', '/readyz')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['status'], 'ready')
+
+    def test_readyz_reports_503_when_upstream_is_down(self):
+        probe = socket.socket()
+        probe.bind(('127.0.0.1', 0))
+        closed_port = probe.getsockname()[1]
+        probe.close()
+        idle = Gateway(('127.0.0.1', 0), f'http://127.0.0.1:{closed_port}', self.key, 1)
+        threading.Thread(target=idle.serve_forever, daemon=True).start()
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', idle.server_port, timeout=5)
+            conn.request('GET', '/readyz')
+            response = conn.getresponse()
+            self.assertEqual(response.status, 503)
+            self.assertEqual(json.loads(response.read())['status'], 'upstream-unavailable')
+            conn.close()
+        finally:
+            idle.shutdown()
+            idle.server_close()
 
     def test_refuses_untrusted_upstream_and_weak_key(self):
         for upstream, key in [('http://example.com', self.key), ('http://127.0.0.1:11434', 'ollama')]:

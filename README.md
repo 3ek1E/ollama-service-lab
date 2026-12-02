@@ -81,6 +81,7 @@ Invoke-RestMethod http://127.0.0.1:8088/api/chat -Method Post `
 ```
 
 - 局域网：停止已有网关后，运行 `./scripts/start.ps1 -Lan`，监听 `0.0.0.0:8088`。客户端使用服务器的真实局域网 IP；`0.0.0.0` 不是客户端访问地址。
+- 就绪检查：`GET /readyz` 无需密钥，会实际探测上游 Ollama（2 秒缓存），可达返回 `200`，不可达返回 `503`；`/healthz` 只表示网关进程存活，不代表模型可用。`public-tunnel.ps1` 在发布隧道前用 `/readyz` 做前置校验。
 - Windows 防火墙需要放行 TCP 8088，建议仅限可信子网；局域网 HTTP 适用于受信网络，跨网络使用 HTTPS。
 - 公网演示：运行 `./scripts/public-tunnel.ps1`，终端日志输出临时 HTTPS 地址。此入口仍需网关密钥。Quick Tunnel 官方限制不支持 SSE，因此用 `stream:false` 演示；流式调用已在本机网关验证。
 - 固定域名部署：使用 [Caddy 配置示例](deploy/Caddyfile)，将域名 DNS 指向服务器，配置 80/443，网关保持回环监听。也可使用有账号的正式 Cloudflare Tunnel。临时隧道不等于长期在线托管服务。

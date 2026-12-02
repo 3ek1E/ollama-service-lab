@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -15,6 +16,10 @@ GET_PATHS = {'/api/version', '/api/tags', '/v1/models'}
 POST_PATHS = {'/api/chat', '/api/generate', '/api/embed', '/api/show',
               '/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/embeddings'}
 MAX_BODY = 2 * 1024 * 1024
+# Readiness probe: unauthenticated but only reports upstream reachability.
+READY_PATH = '/readyz'
+READY_TTL = 2.0
+READY_TIMEOUT = 2
 
 
 class Gateway(ThreadingHTTPServer):
@@ -30,7 +35,42 @@ class Gateway(ThreadingHTTPServer):
         self.api_key = api_key
         self.slots = threading.BoundedSemaphore(max_concurrent)
         self.upstream_timeout = timeout
+        self.ready_state = (None, False)
+        self.ready_lock = threading.Lock()
         super().__init__(address, Handler)
+
+    def probe_upstream(self):
+        """探测上游 Ollama 是否可用。
+
+        入参：无。
+        出参：True 表示 /api/version 返回 2xx，否则 False。
+        失败行为：不抛异常，任何网络错误都按不可用处理。
+        """
+        conn = http.client.HTTPConnection(*self.upstream, timeout=READY_TIMEOUT)
+        try:
+            conn.request('GET', '/api/version')
+            return 200 <= conn.getresponse().status < 300
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            conn.close()
+
+    def check_ready(self):
+        """读取带短缓存的上游可用状态，避免未认证端点被高频调用时压上游。
+
+        入参：无。
+        出参：布尔值，True 表示上游可用。
+        失败行为：不抛异常。
+        """
+        now = time.monotonic()
+        with self.ready_lock:
+            cached_at, cached_value = self.ready_state
+        if cached_at is not None and now - cached_at < READY_TTL:
+            return cached_value
+        value = self.probe_upstream()
+        with self.ready_lock:
+            self.ready_state = (now, value)
+        return value
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -71,7 +111,12 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         path = urlsplit(self.path).path
         if self.path == '/healthz' and self.command == 'GET':
-            return self.send_json(200, {'status': 'gateway-alive', 'readiness': '/api/tags (authenticated)'})
+            return self.send_json(200, {'status': 'gateway-alive', 'readiness': READY_PATH})
+        if self.path == READY_PATH and self.command == 'GET':
+            # 未认证端点：只暴露上游是否可达，不返回模型、版本号或错误细节。
+            ready = self.server.check_ready()
+            return self.send_json(200 if ready else 503,
+                                  {'status': 'ready' if ready else 'upstream-unavailable'})
         if not self.authorized():
             return self.send_json(401, {'error': 'Valid Bearer token or x-api-key required'})
         allowed = GET_PATHS if self.command == 'GET' else POST_PATHS
